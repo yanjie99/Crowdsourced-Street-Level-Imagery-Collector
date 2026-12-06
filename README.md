@@ -16,11 +16,10 @@ collection exactly (see the [user guide](docs/USER_GUIDE.md#11-verification)).
 - **Any study area**: draw it on a map, upload a GeoJSON boundary, or pick an OpenStreetMap administrative area.
 - **Two platforms at once**: Mapillary and KartaView run in parallel lanes, each at its own polite request rate.
 - **Panoramas to views**: 360° panoramas become perspective views, and mis-stitched panoramas are flagged.
-- **Map matching by date**: each capture is matched to the OSM road network as it was on the capture date (via ohsome).
+- **Map matching by date**: each capture is matched to the OSM road network as it was on the capture date (via ohsome API v2).
 - **Resumable**: a rerun continues where it stopped, and offline runs can reuse cached responses.
 - **Checks and reports**: storage estimates, review screens, and a run report with counts, checks and credits.
-- **Safe token handling**: the Mapillary token is kept in Windows Credential Manager (or the `MAPILLARY_TOKEN`
-  environment variable), sent only in the `Authorization` header and masked in logs. It is never written to project files.
+- **Safe credential handling**: the Mapillary token is kept in Windows Credential Manager (or `MAPILLARY_TOKEN`), and the ohsome API v2 key is read from `OHSOME_API_KEY` (or `osm.history_api_key`); both are sent only in request headers and masked in logs.
 
 ## Install
 
@@ -45,27 +44,49 @@ pip install .
 `constraints.txt` pins the library versions the tool was verified with, so a future library release cannot change
 the results unnoticed.
 
-## Quick start
+## Usage roadmap
 
+### 1. One-time configuration
+1. **Set your contact details**: replace `<your name>` and `<your email>` in `platforms.user_agent` (in `collect/defaults.yaml` or per-project in `project.yaml`). Nominatim and other OSM services require a valid contact string.
+2. **Store your Mapillary token** (required when Mapillary is enabled):
+   - Windows: `collect token set` (saved in Windows Credential Manager)
+   - macOS / Linux: `export MAPILLARY_TOKEN="MLY|your_token_here"`
+3. **Set your ohsome API v2 key** (required for Step `5c`/`5d` historical OSM map matching; free key from [account.heigit.org](https://account.heigit.org/)):
+   ```bash
+   export OHSOME_API_KEY="your_heigit_api_key_here"
+   ```
+   *(Or set `osm.history_api_key` in `project.yaml`.)*
+4. **Verify all external services**:
+   ```bash
+   collect doctor
+   ```
+
+### 2. Create a project and run
+**Option A — Local browser interface (recommended):**
 ```bash
-collect token set                         # store your Mapillary token once
-collect init my_area --place "Monaco"     # create a project for a study area
-collect ui --workspace .                  # open the browser interface at http://127.0.0.1:8765/
+collect ui --workspace runs               # opens http://127.0.0.1:8765/
+```
+From the browser UI you can search or draw a study area, edit settings, run or stop steps, inspect storage estimates, complete interactive review gates (strata selection, mis-stitched panoramas, capture-class overrides), and read the final report.
+
+**Option B — Command line:**
+```bash
+collect init runs/monaco --place "Monaco"         # create a project for a study area
+collect check -p runs/monaco/project.yaml         # preflight validation
+collect run all -p runs/monaco/project.yaml       # run every step in order (resumable)
+collect status -p runs/monaco/project.yaml        # inspect last run of every step
 ```
 
-From the command line instead:
+### 3. Pipeline stages
+| Stage | Steps | What it produces |
+|---|---|---|
+| **0 · Setup** | `0a` | Project boundary, derived CRS/timezone/driving side, and MD5-verified dated Geofabrik `.osm.pbf` extract |
+| **1 · Harvest** | `1a`–`1i` | Mapillary & KartaView capture/sequence metadata (parallel lanes), OSM road segments, passes, and duplicate-drive detection |
+| **2 · Selection** | `2w` or `2a`–`2h` | Captures to download (`whole_area`, `selected_area`, or `strata` with tuning/evaluation split and clock checks) |
+| **3 · Download & Views** | `3a`–`3i` | Storage estimate, images & records, 1024 px working copies, 360° panoramas, quality/mis-stitch screening, manifest, travel yaw, and leveled perspective views |
+| **5 · OSM Context** | `5a`–`5d` | Drivable ways & junctions, carriageway widths, historical OSM road geometry (ohsome API v2), and capture-date map matching |
+| **6 · Checks & Report** | `6a` | File completeness audit, storage vs. budget check, fetch log summary, and `06_checks/report.md` with platform credits |
 
-```bash
-collect check  -p my_area/project.yaml
-collect run all -p my_area/project.yaml
-collect status -p my_area/project.yaml
-collect doctor                            # check that every web service answers
-```
-
-**Before your first run**, set your own contact details in `platforms.user_agent` (in `collect/defaults.yaml` or in
-your `project.yaml`). Nominatim and other services ask every client to name a contact.
-
-See the **[user guide](docs/USER_GUIDE.md)** for the workflow, every setting, the outputs and troubleshooting.
+See the **[user guide](docs/USER_GUIDE.md)** for every setting, output schema, and troubleshooting.
 `examples/` holds two complete project files (`singapore.yaml`, `monaco.yaml`).
 
 ## Repository layout

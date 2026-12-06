@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -200,7 +201,12 @@ def extract(cfg, log, offline=False, **_):
     stem = fname.replace("-latest.osm.pbf", "")
     dated = []
     for page in (f"{folder_url}/{stem}.html", folder_url + "/"):     # the region page lists the dated files
-        listing = _get(page, cfg=cfg).decode("utf8", "ignore")
+        try:
+            listing = _get(page, cfg=cfg).decode("utf8", "ignore")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue
+            raise
         dated = sorted(set(re.findall(rf"{re.escape(stem)}-(\d{{6}})\.osm\.pbf", listing)))
         if dated:
             break

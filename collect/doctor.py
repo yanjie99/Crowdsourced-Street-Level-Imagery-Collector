@@ -130,8 +130,22 @@ def checks(cfg=None) -> list[dict]:
     run("Nominatim place search", "services.nominatim", nom,
         lambda: (lambda r: (r[0] == 200, r[2], r[1].decode("utf8", "ignore")[:40]))(_probe(f"{nom}/status", ua)))
     oh = str(g("osm.history_api")).rstrip("/")
-    run("ohsome OSM history", "osm.history_api", oh,
-        lambda: (lambda r: (r[0] == 200, r[2], "metadata answers"))(_probe(f"{oh}/metadata", ua)))
+
+    def ohsome_check():
+        import os
+        st, body, ms = _probe(f"{oh}/metadata", ua)
+        if st != 200:
+            return False, ms, f"HTTP {st}"
+        try:
+            meta = json.loads(body)
+        except ValueError:
+            return False, ms, "non-JSON reply (old v1 URL? use https://api.heigit.org/ohsome-api/v2)"
+        ver = meta.get("apiVersion", "?")
+        end = (meta.get("temporalExtent") or {}).get("end") or ((meta.get("extractRegion") or {}).get("temporalExtent") or {}).get("toTimestamp")
+        has_key = bool((g("osm.history_api_key") if cfg is not None else None) or os.environ.get("OHSOME_API_KEY"))
+        key_note = "API key set" if has_key else "no OHSOME_API_KEY set"
+        return True, ms, f"v{ver}, data to {end or '?'} ({key_note})"
+    run("ohsome OSM history", "osm.history_api", oh, ohsome_check)
     mt = service(cfg, "map_tiles")
     run("Background map tiles", "services.map_tiles", mt,
         lambda: (lambda r: (r[0] == 200, r[2], "tile 0/0/0"))(_probe(mt.format(z=0, x=0, y=0), ua)))

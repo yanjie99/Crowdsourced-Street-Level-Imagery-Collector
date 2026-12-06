@@ -248,18 +248,22 @@ def estimate(cfg: Config, log, offline=False, n=None, **_):
         else:
             urls = {s: [kv_url(u, s) for u in smp.fileurlLTh] for s in cand}
         for s in cand:
-            b = []
+            b, errs = [], []
+            progress.phase(f"estimate {pf} {s}", len(urls[s]), "frames")
             for u in urls[s]:
                 try:
-                    b.append(len(fetch(u, th, ua=ua)) if u else None)
-                except FetchError:
+                    b.append(len(fetch(u, th, tries=2, timeout=20, ua=ua)) if u else None)
+                except FetchError as e:
                     b.append(None)
+                    errs.append(str(e))
+                progress.update(add=1)
             got = [x for x in b if x]
             mb = float(np.mean(got)) / 1e6 if got else np.nan
             rows.append({"platform": pf, "size": s, "sampled": len(b), "available": len(got),
                          "available_share": round(len(got) / len(b), 3) if b else np.nan, "mb_per_frame": round(mb, 3),
                          "frames": len(g), "est_gb": round(mb * len(g) / 1000, 1) if got else np.nan})
-            log.info(f"{pf} {s}: {len(got)}/{len(b)} available, {mb:.3f} MB a frame -> {rows[-1]['est_gb']} GB")
+            extra = f" ({len(errs)} failed, e.g. {errs[0]})" if errs else ""
+            log.info(f"{pf} {s}: {len(got)}/{len(b)} available, {mb:.3f} MB a frame -> {rows[-1]['est_gb']} GB{extra}")
     E = pd.DataFrame(rows, columns=["platform", "size", "sampled", "available", "available_share", "mb_per_frame", "frames", "est_gb"])
     E["budget_gb"] = budget
     E.to_csv(os.path.join(out, "storage_estimate.csv"), index=False)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import glob
 import gzip
+import io
 import json
 import math
 import os
@@ -23,10 +24,11 @@ import numpy as np
 import pandas as pd
 import shapely
 from shapely.geometry import LineString, mapping, shape
-from shapely.ops import transform
+from shapely.ops import transform, unary_union
 
 from .. import progress
 from ..config import Config
+from ..log import register_secret
 
 PLAN_TAGS = ["oneway", "lanes", "turn:lanes", "width", "placement", "bridge", "tunnel", "layer", "source"]
 MORE_TAGS = ["name", "ref", "maxspeed", "junction", "lanes:forward", "lanes:backward", "width:carriageway"]
@@ -222,50 +224,136 @@ def _frames(cfg, regions):
     return M
 
 
+def _poly_only(geom):
+    """ohsome v2 accepts only Polygon or MultiPolygon as GeoJSON aoi; drop stray points/lines from intersections."""
+    if geom.is_empty:
+        return None
+    if geom.geom_type in ("Polygon", "MultiPolygon"):
+        return geom
+    if geom.geom_type == "GeometryCollection":
+        polys = [g for g in geom.geoms if g.geom_type in ("Polygon", "MultiPolygon") and not g.is_empty and g.area > 0]
+        return unary_union(polys) if polys else None
+    return None
+
+
 def _quarters(poly):
     """The parts of a polygon in the four quarters of its bounding box (empty parts left out)."""
     from shapely.geometry import box
     x0, y0, x1, y1 = poly.bounds
     xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
-    out = [poly.intersection(box(*b)) for b in ((x0, y0, xm, ym), (xm, y0, x1, ym), (x0, ym, xm, y1), (xm, ym, x1, y1))]
-    return [q for q in out if not q.is_empty and q.area > 0]
+    out = [_poly_only(poly.intersection(box(*b)))
+           for b in ((x0, y0, xm, ym), (xm, y0, x1, ym), (x0, ym, xm, y1), (xm, ym, x1, y1))]
+    return [q for q in out if q is not None and not q.is_empty and q.area > 0]
 
 
-def _history_area(requests, url, poly, name, params, ua, log, pause, depth=0, max_depth=3, tries=2):
-    """Full history of one area from ohsome. ohsome streams its reply, so a request that runs into the server's
-    time limit can end with status 200 but a cut-off body (ohsome then appends status 413, "query is too large in
-    respect to the given timeout"); such a reply counts as a failed attempt, and a 413 splits the area at once. An area that
-    fails `tries` times is split into quarters (down to max_depth levels; the last level gets 5 tries). Features
-    of ways that cross a split appear in more than one part and are kept once (osm id + validFrom).
-    Returns (features, bytes received, requests that succeeded)."""
+def _ohsome_key(cfg: Config) -> str | None:
+    key = (cfg.get("osm.history_api_key", None) or os.environ.get("OHSOME_API_KEY") or "").strip()
+    if key:
+        register_secret(key)
+        return key
+    return None
+
+
+def _iso_utc(val, cap_iso: str | None = None) -> str | None:
+    if val is None:
+        return cap_iso
+    if isinstance(val, str):
+        ts = pd.Timestamp(val)
+    else:
+        ts = pd.Timestamp(val)
+    if pd.isna(ts):
+        return cap_iso
+    ts = ts.tz_convert("UTC") if ts.tzinfo else ts.tz_localize("UTC")
+    if cap_iso:
+        cap = pd.Timestamp(cap_iso)
+        cap = cap.tz_convert("UTC") if cap.tzinfo else cap.tz_localize("UTC")
+        if ts > cap:
+            ts = cap
+    return ts.isoformat().replace("+00:00", "Z")
+
+
+def _parquet_to_features(raw_bytes: bytes, t1: str) -> list[dict]:
+    """Convert ohsome API v2 /extraction/contributions.parquet bytes into GeoJSON features for Step 5d."""
+    import pyarrow.parquet as pq
+
+    tbl = pq.read_table(io.BytesIO(raw_bytes))
+    if tbl.num_rows == 0:
+        return []
+    cols = set(tbl.column_names)
+
+    def pick(*names):
+        return next((n for n in names if n in cols), None)
+
+    c_id = pick("osm_id", "id")
+    c_type = pick("osm_type", "type")
+    c_ver = pick("version", "osm_version")
+    c_vf = pick("edit_timestamp", "valid_from", "timestamp")
+    c_vt = pick("valid_to_timestamp", "valid_to")
+    c_tags = pick("tags")
+    c_geom = pick("geometry", "geom")
+    c_ctype = pick("contribution_type", "contrib_type", "status")
+    if not (c_id and c_vf and c_geom):
+        raise ValueError(f"unexpected ohsome v2 parquet columns: {sorted(cols)}")
+
+    feats = []
+    for row in tbl.to_pylist():
+        ctype = str(row.get(c_ctype) or "").upper() if c_ctype else ""
+        if ctype in ("DELETION", "DELETED"):
+            continue
+        gval = row.get(c_geom)
+        if gval is None:
+            continue
+        geom = shapely.from_wkb(gval) if isinstance(gval, (bytes, bytearray, memoryview)) else shapely.from_wkt(str(gval))
+        if geom is None or geom.is_empty:
+            continue
+        raw_tags = row.get(c_tags) if c_tags else None
+        props = dict(raw_tags) if raw_tags is not None else {}
+        otype = str(row.get(c_type) or "way").lower() if c_type else "way"
+        props["@osmId"] = f"{otype}/{row[c_id]}"
+        if c_ver and row.get(c_ver) is not None:
+            props["@version"] = int(row[c_ver])
+        props["@validFrom"] = _iso_utc(row.get(c_vf))
+        props["@validTo"] = _iso_utc(row.get(c_vt) if c_vt else None, cap_iso=t1)
+        feats.append({"type": "Feature", "properties": props, "geometry": mapping(geom)})
+    return feats
+
+
+def _history_area_v2(requests, url, poly, name, flt, t0, t1, headers, log, pause, depth=0, max_depth=3, tries=2):
+    """Full history of one area from ohsome API v2 (/extraction/contributions.parquet).
+    Splits into quarters on 413/504/too-large or repeated failures, deduplicating by (osmId, validFrom)."""
+    aoi = _poly_only(poly)
+    if aoi is None:
+        return [], 0, 0
     n = tries if depth < max_depth else 5
     err = ""
+    payload = {"aoi": mapping(aoi), "filter": flt, "time": {"start": t0, "end": t1}}
     for attempt in range(n):
-        fc = {"type": "FeatureCollection", "features": [{"type": "Feature", "id": name, "properties": {},
-                                                       "geometry": mapping(poly)}]}
         try:
-            resp = requests.post(url, data={**params, "bpolys": json.dumps(fc)}, headers=ua, timeout=900)
+            resp = requests.post(url, json=payload, headers=headers, timeout=900)
             if resp.status_code == 200:
                 try:
-                    return resp.json().get("features", []), len(resp.content), 1
-                except ValueError:
-                    # a cut-off stream; ohsome usually appends its error message at the end
-                    err = f"incomplete reply ({len(resp.content) / 1e6:.1f} MB), ends with: {resp.text[-300:]!r}"
+                    return _parquet_to_features(resp.content, t1), len(resp.content), 1
+                except Exception as e:  # noqa: BLE001
+                    err = f"invalid parquet reply ({len(resp.content) / 1e6:.1f} MB): {e}"
+            elif resp.status_code in (401, 403):
+                raise RuntimeError(f"ohsome API v2 rejected the API key (HTTP {resp.status_code}): {resp.text[:200]}")
+            elif resp.status_code in (400, 422):
+                raise RuntimeError(f"ohsome API v2 rejected the request (HTTP {resp.status_code}): {resp.text[:300]}")
             else:
                 err = f"HTTP {resp.status_code}: {resp.text[:200]}"
         except requests.RequestException as e:
             err = repr(e)
         log.info(f"{name} attempt {attempt + 1} failed: {err}")
-        if depth < max_depth and ("413" in err or "too large" in err):
-            break                                        # ohsome says the area is too heavy: retrying the same request won't help
+        if depth < max_depth and any(s in err.lower() for s in ("413", "504", "too large", "timeout")):
+            break
         if attempt + 1 < n:
             time.sleep(30 * (attempt + 1))
     if depth >= max_depth:
         raise RuntimeError(f"{name}: ohsome gave up after {n} attempts and {depth} splits; last error: {err}")
     log.info(f"{name}: splitting into quarters (smaller requests finish within ohsome's time limit)")
     feats, nbytes, parts, seen = [], 0, 0, set()
-    for i, q in enumerate(_quarters(poly)):
-        f, b, k = _history_area(requests, url, q, f"{name}.{i}", params, ua, log, pause, depth + 1, max_depth, tries)
+    for i, q in enumerate(_quarters(aoi)):
+        f, b, k = _history_area_v2(requests, url, q, f"{name}.{i}", flt, t0, t1, headers, log, pause, depth + 1, max_depth, tries)
         nbytes, parts = nbytes + b, parts + k
         for ft in f:
             key = (ft["properties"].get("@osmId"), ft["properties"].get("@validFrom"))
@@ -276,16 +364,46 @@ def _history_area(requests, url, poly, name, params, ua, log, pause, depth=0, ma
     return feats, nbytes, parts
 
 
+def _get_metadata(requests, api, headers, log, tries=5):
+    err = ""
+    for attempt in range(tries):
+        try:
+            resp = requests.get(f"{api}/metadata", headers=headers, timeout=60)
+            if resp.status_code == 200:
+                try:
+                    return resp.json()
+                except ValueError:
+                    err = f"non-JSON reply ({len(resp.content)} bytes): {resp.text[:200]!r}"
+            else:
+                err = f"HTTP {resp.status_code}: {resp.text[:200]!r}"
+        except requests.RequestException as e:
+            err = repr(e)
+        log.info(f"ohsome /metadata attempt {attempt + 1}/{tries} failed: {err}")
+        if attempt + 1 < tries:
+            time.sleep(15 * (attempt + 1))
+    raise RuntimeError(f"ohsome gave up on /metadata after {tries} attempts; last error: {err}")
+
+
 def history(cfg: Config, log, regions=None, **_):
     import requests
     out = out_dir(cfg)
     os.makedirs(os.path.join(out, "history"), exist_ok=True)
-    api = cfg.get("osm.history_api")
+    api = str(cfg.get("osm.history_api")).rstrip("/")
     ua = {"User-Agent": cfg.get("platforms.user_agent", "collect")}
+    key = _ohsome_key(cfg)
+    if not key:
+        raise RuntimeError("No ohsome API key: get a free key at https://account.heigit.org/ and set the "
+                           "OHSOME_API_KEY environment variable (or osm.history_api_key in project.yaml)")
+    headers = {**ua, "authorization": key}
     margin, simp = cfg.get("step5_osm.history_margin_m"), cfg.get("step5_osm.history_simplify_m")
     pause = cfg.get("step5_osm.history_pause_s")
-    meta = requests.get(f"{api}/metadata", headers=ua, timeout=60).json()
-    t0, t1 = meta["extractRegion"]["temporalExtent"]["fromTimestamp"], meta["extractRegion"]["temporalExtent"]["toTimestamp"]
+    meta = _get_metadata(requests, api, headers, log)
+    if "temporalExtent" in meta:
+        te = meta["temporalExtent"]
+        t0, t1 = te["start"], te["end"]
+    else:
+        te = meta["extractRegion"]["temporalExtent"]
+        t0, t1 = te["fromTimestamp"], te["toTimestamp"]
     M = _frames(cfg, regions)
     regs, polys = [], {}
     for cell, g in M.groupby("region"):
@@ -312,9 +430,8 @@ def history(cfg: Config, log, regions=None, **_):
         if os.path.exists(path):
             continue
         t = time.time()
-        feats, nbytes, parts = _history_area(requests, f"{api}/elementsFullHistory/geometry", polys[r.cell], r.cell,
-                                             {"time": f"{t0},{t1}", "filter": flt, "properties": "tags,metadata",
-                                              "clipGeometry": "false"}, ua, log, pause)
+        feats, nbytes, parts = _history_area_v2(requests, f"{api}/extraction/contributions.parquet", polys[r.cell],
+                                                r.cell, flt, t0, t1, headers, log, pause)
         js = {"type": "FeatureCollection", "features": feats}
         with gzip.open(path + ".tmp", "wt", encoding="utf8") as f:
             json.dump(js, f)

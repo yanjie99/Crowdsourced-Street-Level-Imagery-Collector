@@ -52,7 +52,7 @@ platforms:
   # 3b and 3d run as two parallel lanes, one per platform. Each platform keeps its own rate, so neither gets more requests.
   parallel: true
 osm:
-  history_api: https://api.ohsome.org/v1
+  history_api: https://api.heigit.org/ohsome-api/v2
   camera_highways:
   - motorway
   - trunk
